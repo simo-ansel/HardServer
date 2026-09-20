@@ -1,0 +1,167 @@
+# =============================================================================
+# hardserver.conf — Configurazione di HardServer
+#
+# Copia questo file in hardserver.conf e adatta i valori.
+# Lo script funziona anche senza: questi sono i valori predefiniti.
+#
+# La sintassi è Bash: il file viene letto con "source".
+# =============================================================================
+
+
+# =============================================================================
+# UTENTE AMMINISTRATIVO
+# =============================================================================
+
+# Utente che deve mantenere l'accesso SSH dopo l'hardening.
+# Lasciando il campo vuoto viene usato l'utente che ha invocato sudo,
+# cioè quasi sempre quello della sessione corrente.
+#
+# È l'impostazione più importante del file: prima di disabilitare le
+# password, lo script verifica che questo utente abbia una chiave SSH
+# funzionante. Senza, si rifiuta di procedere.
+ADMIN_USER=""
+
+
+# =============================================================================
+# SSH
+# =============================================================================
+
+# Porta di ascolto. Cambiarla riduce il rumore delle scansioni automatiche,
+# ma non è una misura di sicurezza: ricordati di aggiornare anche
+# FIREWALL_ALLOW_PORTS qui sotto.
+SSH_PORT=22
+
+# Accesso diretto come root.
+#   no                 nessun accesso root (consigliato)
+#   prohibit-password  root solo con chiave, mai con password
+SSH_PERMIT_ROOT_LOGIN="no"
+
+# Autenticazione con password.
+# "no" è l'impostazione sicura, ma richiede una chiave SSH già installata.
+# Impostare "yes" solo se non puoi ancora usare le chiavi.
+SSH_PASSWORD_AUTH="no"
+
+# Tentativi di autenticazione per connessione.
+SSH_MAX_AUTH_TRIES=3
+
+# Secondi concessi per completare l'autenticazione.
+SSH_LOGIN_GRACE_TIME=30
+
+# Elenco degli utenti autorizzati, separati da spazio.
+# Vuoto = tutti gli utenti del sistema.
+#   SSH_ALLOW_USERS="admin deploy"
+SSH_ALLOW_USERS=""
+
+# Inoltro dell'agente e delle connessioni TCP: raramente servono su un
+# server e ampliano la superficie di attacco.
+SSH_ALLOW_AGENT_FORWARDING="no"
+SSH_ALLOW_TCP_FORWARDING="no"
+
+# Disconnessione delle sessioni inattive (secondi × numero di controlli).
+# 300 × 2 = disconnessione dopo circa 10 minuti di inattività.
+SSH_CLIENT_ALIVE_INTERVAL=300
+SSH_CLIENT_ALIVE_COUNT=2
+
+# Limita gli algoritmi crittografici a quelli moderni.
+# Impostare "false" se devi accettare client molto datati.
+SSH_MODERN_CRYPTO=true
+
+
+# =============================================================================
+# CERTIFICATE AUTHORITY SSH (facoltativa)
+#
+# Con una CA il server si fida di una sola chiave invece che di molte:
+# i certificati firmati valgono su tutti i server e scadono da soli.
+#
+# Per generare una CA (sulla TUA macchina, non sul server):
+#   ./hardserver.sh --gen-ca ~/.ssh/hardserver_ca
+#
+# Poi copia la sola chiave PUBBLICA sul server e indicala qui.
+# =============================================================================
+
+SSH_USE_CA=false
+SSH_CA_PUBKEY=""        # es. "/root/hardserver_ca.pub"
+
+
+# =============================================================================
+# FIREWALL
+# =============================================================================
+
+FIREWALL_ENABLE=true
+
+# Porte da lasciare aperte in ingresso. Tutto il resto viene bloccato.
+# La porta SSH viene aperta PRIMA di attivare il firewall, per non
+# interrompere la sessione in corso.
+FIREWALL_ALLOW_PORTS=("22/tcp")
+# Esempio per un server web:
+#FIREWALL_ALLOW_PORTS=("22/tcp" "80/tcp" "443/tcp")
+
+
+# =============================================================================
+# FAIL2BAN
+# =============================================================================
+
+FAIL2BAN_ENABLE=true
+
+# Tentativi falliti tollerati prima del blocco.
+FAIL2BAN_MAXRETRY=3
+
+# Finestra entro cui contare i tentativi.
+FAIL2BAN_FINDTIME="10m"
+
+# Durata del blocco. Accetta anche "1d", "1w", oppure -1 per permanente.
+FAIL2BAN_BANTIME="1h"
+
+# Indirizzi da non bloccare mai, separati da spazio.
+# Utile per la propria rete locale: evita di autobloccarsi.
+#   FAIL2BAN_IGNORE_IP="192.168.1.0/24"
+FAIL2BAN_IGNORE_IP=""
+
+
+# =============================================================================
+# AUDITD
+# =============================================================================
+
+AUDIT_ENABLE=true
+
+# File da sorvegliare: ogni lettura o modifica genera un evento.
+# Le regole vengono scritte in /etc/audit/rules.d/ e sopravvivono al riavvio.
+AUDIT_WATCH_FILES=(
+    "/etc/passwd"
+    "/etc/shadow"
+    "/etc/group"
+    "/etc/gshadow"
+    "/etc/sudoers"
+    "/etc/ssh/sshd_config"
+)
+
+
+# =============================================================================
+# PARAMETRI DEL KERNEL
+# =============================================================================
+
+# Protezioni di rete: anti-spoofing, niente reindirizzamenti ICMP,
+# protezione dai SYN flood.
+SYSCTL_ENABLE=true
+
+
+# =============================================================================
+# AGGIORNAMENTI AUTOMATICI
+# =============================================================================
+
+# Installa automaticamente gli aggiornamenti di sicurezza.
+# Su Debian/Ubuntu usa unattended-upgrades, su Fedora/RHEL dnf-automatic.
+AUTO_UPDATES_ENABLE=true
+
+
+# =============================================================================
+# BACKUP
+# =============================================================================
+
+# Dove salvare le copie dei file prima di modificarli.
+BACKUP_DIR="/var/backups/hardserver"
+
+# Rispondi "sì" automaticamente a ogni domanda.
+# Serve per l'esecuzione non presidiata; usalo solo dopo aver verificato
+# il risultato con --dry-run.
+ASSUME_YES=false

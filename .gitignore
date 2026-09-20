@@ -1,0 +1,16 @@
+# Configurazione locale: può contenere nomi utente e indirizzi IP
+hardserver.conf
+
+# Chiavi della Certificate Authority: non devono MAI finire nel repository
+*_ca
+*_ca.pub
+hardserver_ca*
+*.pem
+id_*
+
+# Log e file temporanei
+*.log
+*~
+*.swp
+*.bak
+.DS_Store
