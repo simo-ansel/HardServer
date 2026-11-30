@@ -6,6 +6,10 @@
 # con marca temporale, e ogni copia viene annotata in un manifesto.
 # Il ripristino rilegge il manifesto e rimette tutto al suo posto,
 # così una configurazione sbagliata non è mai definitiva.
+#
+# Il ripristino riguarda i FILE. Le regole del firewall e i pacchetti
+# installati restano come sono: si annullano con gli strumenti propri
+# (ufw, firewall-cmd, il gestore dei pacchetti).
 # =============================================================================
 
 set -euo pipefail
@@ -106,6 +110,7 @@ backup::restore() {
     ui::step "Ripristino da $(basename "$sessione")"
 
     local originale copia ripristinati=0 rimossi=0
+    local -a toccati=()
     while IFS='|' read -r originale copia; do
         [[ "$originale" == \#* || -z "$originale" ]] && continue
 
@@ -115,6 +120,7 @@ backup::restore() {
                 rm -f "$originale"
                 ui::ok "Rimosso $originale (creato da HardServer)" "ripristino"
                 rimossi=$((rimossi+1))
+                toccati+=("$originale")
             fi
             continue
         fi
@@ -127,11 +133,53 @@ backup::restore() {
         cp -a "$copia" "$originale"
         ui::ok "Ripristinato $originale" "ripristino"
         ripristinati=$((ripristinati+1))
+        toccati+=("$originale")
     done < "$manifesto"
 
     ui::info ""
     ui::info "$ripristinati file ripristinati, $rimossi rimossi."
-    ui::info "Riavvia i servizi interessati, per esempio:"
-    ui::info "  systemctl restart ${SSH_SERVICE:-sshd}"
+    (( ${#toccati[@]} > 0 )) && backup::_reload_services "${toccati[@]}"
+    return 0
+}
+
+# I file ripristinati contano solo quando i servizi li rileggono.
+# Uso: backup::_reload_services <percorso>...
+backup::_reload_services() {
+    local percorsi=" $* "
+
+    ui::step "Servizi"
+
+    if [[ "$percorsi" == *" /etc/ssh/"* ]]; then
+        # Un sshd riavviato con una configurazione non valida non riparte:
+        # in quel caso meglio lasciare in esecuzione quello attuale.
+        if ! ssh::validate_config >/dev/null 2>&1; then
+            ui::fail "La configurazione SSH ripristinata non è valida: ${SSH_SERVICE} non riavviato" "ripristino"
+            ui::info "Controlla con: sshd -t"
+        elif [[ "$HAS_SYSTEMD" == "true" ]]; then
+            ssh::restart || true
+        else
+            ui::warn "systemd assente: riavvia ${SSH_SERVICE} manualmente" "ripristino"
+        fi
+    fi
+
+    if [[ "$percorsi" == *" /etc/sysctl.d/"* ]]; then
+        sysctl --system &>/dev/null || true
+        ui::ok "Parametri del kernel ricaricati" "ripristino"
+        ui::info "I valori tolti dai file restano attivi fino al prossimo riavvio."
+    fi
+
+    if [[ "$percorsi" == *" /etc/audit/"* ]] && command -v augenrules &>/dev/null; then
+        augenrules --load &>/dev/null \
+            && ui::ok "Regole di auditd ricaricate" "ripristino" \
+            || ui::warn "Ricarica delle regole di auditd fallita" "ripristino"
+    fi
+
+    if [[ "$percorsi" == *" /etc/fail2ban/"* && "$HAS_SYSTEMD" == "true" ]]; then
+        systemctl restart fail2ban &>/dev/null \
+            && ui::ok "Fail2Ban riavviato" "ripristino" \
+            || ui::warn "Riavvio di Fail2Ban fallito" "ripristino"
+    fi
+
+    ui::info "Regole del firewall e pacchetti installati non vengono annullati."
     return 0
 }

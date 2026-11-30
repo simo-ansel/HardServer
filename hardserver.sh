@@ -19,7 +19,9 @@
 #   --apply        Applica l'hardening. Ogni file modificato viene copiato
 #                  prima in /var/backups/hardserver.
 #
-#   --rollback     Ripristina i file dall'ultimo backup.
+#   --rollback [sessione]
+#                  Ripristina i file dall'ultimo backup, o dalla sessione
+#                  indicata (vedi --list-backups), e ricarica i servizi.
 #
 #   --list-backups Elenca i backup disponibili.
 #
@@ -43,7 +45,7 @@ HARDSERVER_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly HARDSERVER_DIR
 readonly LIB_DIR="${HARDSERVER_DIR}/lib"
 readonly CONF_FILE="${HARDSERVER_DIR}/hardserver.conf"
-readonly HARDSERVER_VERSION="2.0"
+readonly HARDSERVER_VERSION="2.1"
 
 # --------------------------------------------------------------------------
 # Caricamento moduli e configurazione
@@ -93,7 +95,6 @@ _load_config() {
     : "${SYSCTL_ENABLE:=true}"
     : "${AUTO_UPDATES_ENABLE:=true}"
     : "${BACKUP_DIR:=/var/backups/hardserver}"
-    : "${ASSUME_YES:=false}"
 
     # Gli array non si possono impostare con l'espansione ":="
     if [[ -z "${FIREWALL_ALLOW_PORTS+x}" ]]; then
@@ -163,11 +164,12 @@ _run_apply() {
     [[ "$simulazione" != "true" ]] && ui::info "Backup in: ${BACKUP_SESSION}"
 
     # L'ordine conta: il firewall apre la porta SSH prima che SSH venga
-    # riconfigurato, e SSH viene messo in sicurezza prima di Fail2Ban
-    # che ne osserva i log.
+    # riconfigurato; la chiave della CA va installata prima di scrivere la
+    # configurazione SSH, che deve indicarla in TrustedUserCAKeys; SSH viene
+    # messo in sicurezza prima di Fail2Ban, che ne osserva i log.
     [[ "${FIREWALL_ENABLE}" == "true" ]]     && { firewall::apply || true; }
-    ssh::harden || true
     [[ "${SSH_USE_CA}" == "true" && -n "${SSH_CA_PUBKEY}" ]] && { ssh_ca::install "$SSH_CA_PUBKEY" || true; }
+    ssh::harden || true
     [[ "${FAIL2BAN_ENABLE}" == "true" ]]     && { fail2ban::apply || true; }
     [[ "${AUDIT_ENABLE}" == "true" ]]        && { audit::apply || true; }
     [[ "${SYSCTL_ENABLE}" == "true" ]]       && { sysctl::apply || true; }

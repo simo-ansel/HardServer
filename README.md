@@ -1,283 +1,286 @@
 # HardServer
 
-Hardening automatizzato per server Linux. Configura OpenSSH, firewall,
-protezione dagli attacchi a forza bruta, sorveglianza dei file di sistema e
-parametri del kernel, in modo reversibile e senza rischio di perdere
-l'accesso al server.
+Automated, reversible hardening for Linux servers. HardServer configures OpenSSH, a
+default-deny firewall, brute-force protection, audit rules, kernel network parameters and
+automatic security updates, without the risk of locking you out of your own server.
 
 ![Bash](https://img.shields.io/badge/Bash-5.0%2B-4EAA25?logo=gnubash&logoColor=white)
-![Linux](https://img.shields.io/badge/Linux-Debian%20%7C%20RHEL%20%7C%20Arch-FCC624?logo=linux&logoColor=black)
-![ShellCheck](https://img.shields.io/badge/ShellCheck-clean-brightgreen)
+![Linux](https://img.shields.io/badge/Linux-Debian%20%7C%20RHEL%20%7C%20Arch%20%7C%20SUSE-FCC624?logo=linux&logoColor=black)
+[![CI](https://github.com/simo-ansel/HardServer/actions/workflows/ci.yml/badge.svg)](https://github.com/simo-ansel/HardServer/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/License-MIT-blue)
 
 ---
 
-## Il problema che risolve
+## The problem it solves
 
-Uno script di hardening può facilmente chiuderti fuori dal tuo stesso server:
-basta disabilitare l'autenticazione con password quando non è ancora stata
-installata una chiave SSH, e l'accesso è perso in modo definitivo.
+A hardening script can easily lock you out: disable password authentication before an SSH
+key is installed, and remote access is gone for good. HardServer is built around three
+guarantees:
 
-HardServer è costruito attorno a tre garanzie:
-
-1. **Non ti chiude fuori.** Prima di toccare SSH verifica che esista una
-   chiave utilizzabile. Se non la trova si ferma e spiega come crearla.
-2. **Valida prima di applicare.** La configurazione di SSH viene controllata
-   con `sshd -t` e, se non è valida, annullata automaticamente.
-3. **È reversibile.** Ogni file viene copiato prima della modifica, e
-   `--rollback` riporta il sistema allo stato precedente, rimuovendo anche
-   i file che non esistevano.
+1. **It does not lock you out.** Before touching SSH it checks that the admin user can still
+   log in: a working key in `authorized_keys` (or an SSH certificate authority), and no rule
+   that would exclude that user (`PermitRootLogin no` for a root admin, an `AllowUsers` list
+   without them, a port SELinux does not allow). If a check fails, nothing is changed.
+2. **It validates before applying, and verifies after.** The SSH configuration is checked with
+   `sshd -t` and reverted automatically if it is invalid or if the service fails to restart.
+   After the restart, the values sshd actually uses (`sshd -T`) are compared with the requested
+   ones, so a setting overridden by another file is reported instead of silently ignored.
+3. **It is reversible.** Every file is backed up before it is changed, and `--rollback`
+   restores the previous files, removes the ones HardServer created and reloads the affected
+   services.
 
 ---
 
-## Guida rapida
+## Quick start
 
 ```bash
-git clone https://github.com/USERNAME/hardserver.git   # sostituisci USERNAME
-cd hardserver
-chmod +x hardserver.sh
+git clone https://github.com/simo-ansel/HardServer.git
+cd HardServer
 
-# 1. Guarda com'è messo il server adesso (non modifica niente)
+# 1. See how the server stands today (changes nothing)
 sudo ./hardserver.sh --audit
 
-# 2. Configura
+# 2. Configure (optional: every setting has a safe default)
 cp hardserver.conf.example hardserver.conf
 nano hardserver.conf
 
-# 3. Guarda cosa cambierebbe
+# 3. See what would change
 sudo ./hardserver.sh --dry-run
 
-# 4. Applica
+# 4. Apply
 sudo ./hardserver.sh --apply
 ```
 
-> **Prima del passo 4 su un server remoto**: assicurati di poter accedere
-> con una chiave SSH.
+> **Before step 4 on a remote server**, make sure you can log in with an SSH key:
 > ```bash
-> ssh-keygen -t ed25519            # sul TUO computer, se non ne hai già una
-> ssh-copy-id utente@server
-> ssh utente@server                # deve funzionare senza chiedere la password
+> ssh-keygen -t ed25519            # on YOUR computer, if you do not have a key yet
+> ssh-copy-id user@server
+> ssh user@server                  # must work without asking for a password
 > ```
-> Dopo l'applicazione, **verifica l'accesso da un secondo terminale prima di
-> chiudere la sessione corrente**.
+> After applying, **check access from a second terminal before closing the current session**.
+
+The command-line output and the code comments are in Italian.
 
 ---
 
-## Modalità
+## Modes
 
-| Comando | Cosa fa |
+| Command | What it does |
 |---|---|
-| `--audit` | Esamina il sistema e riporta lo stato di ogni controllo. Non modifica nulla. |
-| `--dry-run` | Elenca ogni modifica che verrebbe applicata. |
-| `--apply` | Applica l'hardening, con backup di ogni file toccato. |
-| `--rollback` | Ripristina l'ultimo backup. |
-| `--list-backups` | Elenca i backup disponibili. |
-| `--gen-ca [percorso]` | Genera una Certificate Authority SSH. |
-| `--help` | Mostra l'elenco delle opzioni. |
+| `--audit` | Inspects the system and reports the state of every control. Changes nothing. |
+| `--dry-run` | Lists every change that would be made. |
+| `--apply` | Applies the hardening, backing up every file it touches. |
+| `--rollback [session]` | Restores the latest backup session (or the one given) and reloads the affected services. |
+| `--list-backups` | Lists the available backup sessions. |
+| `--gen-ca [path]` | Generates an SSH certificate authority, on the admin machine. |
+| `--help` | Shows the usage. |
 
 ---
 
-## Cosa viene applicato
+## What it applies
 
 ### OpenSSH
 
-Le direttive vengono scritte in `/etc/ssh/sshd_config.d/99-hardserver.conf`,
-senza toccare il file principale: per annullare tutto basta eliminare un file.
+Directives are written to `/etc/ssh/sshd_config.d/00-hardserver.conf`, leaving the main file
+untouched. sshd keeps the **first** value it reads for each directive and reads drop-in files in
+lexical order, so the `00-` prefix makes these settings win over distribution drop-ins such as
+`50-cloud-init.conf` (which re-enables passwords on cloud images) or `50-redhat.conf`.
 
-| Direttiva | Valore | Perché |
+| Directive | Value | Why |
 |---|---|---|
-| `PermitRootLogin` | `no` | root è il primo bersaglio di ogni attacco automatico |
-| `PasswordAuthentication` | `no` | le chiavi non sono indovinabili, le password sì |
-| `PermitEmptyPasswords` | `no` | — |
-| `KbdInteractiveAuthentication` | `no` | altra via d'accesso basata su password |
-| `MaxAuthTries` | `3` | riduce i tentativi per connessione |
-| `LoginGraceTime` | `30` | chiude le connessioni che restano appese |
-| `X11Forwarding` | `no` | inutile su un server |
-| `AllowTcpForwarding` | `no` | impedisce di usare il server come ponte |
-| `LogLevel` | `VERBOSE` | necessario a Fail2Ban per riconoscere i tentativi |
-| `Ciphers`, `KexAlgorithms`, `MACs` | moderni | esclude algoritmi obsoleti |
+| `PermitRootLogin` | `no` | root is the first target of every automated attack |
+| `PasswordAuthentication` | `no` | keys cannot be guessed, passwords can |
+| `KbdInteractiveAuthentication` | `no` | another password-based way in |
+| `PermitEmptyPasswords` | `no` | never acceptable |
+| `MaxAuthTries` | `3` | fewer attempts per connection |
+| `LoginGraceTime` | `30` | drops connections that never authenticate |
+| `MaxStartups` | `10:30:60` | limits concurrent unauthenticated connections |
+| `X11Forwarding`, `AllowAgentForwarding`, `AllowTcpForwarding` | `no` | the server cannot be used as a pivot |
+| `PermitUserEnvironment` | `no` | users cannot inject environment variables into sshd |
+| `ClientAliveInterval` × `ClientAliveCountMax` | `300` × `2` | idle sessions close after about 10 minutes |
+| `LogLevel` | `VERBOSE` | Fail2Ban needs it to recognise failed attempts |
+| `KexAlgorithms`, `Ciphers`, `MACs` | Curve25519, ChaCha20-Poly1305, AES-GCM, encrypt-then-MAC | no legacy algorithms |
+
+Optional: a non-standard `Port`, an `AllowUsers` list and `TrustedUserCAKeys` for a certificate
+authority.
 
 ### Firewall
 
-Politica predefinita: **tutto bloccato in ingresso**, solo le porte indicate
-restano aperte. La porta SSH viene aperta *prima* di attivare il firewall,
-per non interrompere la sessione in corso.
-
-Usa UFW su Debian/Ubuntu e firewalld su Fedora/RHEL, a seconda di cosa trova.
+Default policy: **deny incoming**, only the listed ports stay open. The SSH port in the new
+configuration and the one in sshd's current configuration are always opened, before the
+firewall is enabled, so neither the current session nor the next one is cut off. With firewalld,
+ports are added to the active zone, and `--audit` lists the zone's open services and ports.
 
 ### Fail2Ban
 
-Blocca gli indirizzi che superano la soglia di tentativi falliti. La
-configurazione viene scritta in `jail.local`, non in `jail.conf`, che gli
-aggiornamenti del pacchetto sovrascrivono.
-
-Include `ignoreip` per le reti locali: senza, un errore ripetuto dalla
-propria rete porta ad autobloccarsi.
-
-Su sistemi senza `/var/log/auth.log` (Arch, Fedora recenti) passa
-automaticamente al backend `systemd`.
+Bans addresses that exceed the failed-login threshold. The configuration goes to `jail.local`,
+not `jail.conf`, which package updates overwrite. Loopback and the networks in
+`FAIL2BAN_IGNORE_IP` are never banned. On systems without `/var/log/auth.log` (Arch, recent
+Fedora and Debian) it reads the systemd journal instead.
 
 ### Auditd
 
-Sorveglia i file di sistema sensibili. Le regole vengono scritte in
-`/etc/audit/rules.d/`, quindi **sopravvivono al riavvio**: quelle impostate
-con `auditctl` da riga di comando si perdono.
+Rules go to `/etc/audit/rules.d/`, so they **survive a reboot** (rules added with `auditctl`
+are lost). HardServer watches writes and attribute changes on sensitive files (`/etc/passwd`,
+`/etc/shadow`, `/etc/sudoers`, `/etc/sudoers.d/`, …) and the system calls that load and unload
+kernel modules (`init_module`, `finit_module`, `delete_module`), whichever tool performs them.
 
-Oltre ai file configurabili, sorveglia il caricamento dei moduli del kernel.
-
-Per consultare gli eventi:
 ```bash
 sudo ausearch -k hardserver_file
+sudo ausearch -k hardserver_moduli
 ```
 
-### Parametri del kernel
+### Kernel parameters
 
-Scritti in `/etc/sysctl.d/99-hardserver.conf`:
+Written to `/etc/sysctl.d/99-hardserver.conf` (for sysctl the **last** file wins, the opposite
+of sshd):
 
-- protezione dallo spoofing degli indirizzi (`rp_filter`)
-- reindirizzamenti ICMP rifiutati, in entrata e in uscita
-- instradamento dall'origine disattivato
-- protezione dai SYN flood (`tcp_syncookies`)
-- indirizzi del kernel e buffer dei messaggi non leggibili da utenti normali
-- protezione dagli attacchi via link simbolici in `/tmp`
+- reverse-path filtering against spoofed source addresses (`rp_filter`)
+- ICMP redirects refused and not sent, source routing disabled
+- SYN-flood protection (`tcp_syncookies`)
+- martian packets logged, broadcast pings ignored
+- kernel addresses and the kernel log hidden from unprivileged users (`kptr_restrict`, `dmesg_restrict`)
+- symlink and hardlink protection in world-writable directories (`protected_symlinks`, `protected_hardlinks`)
 
-### Aggiornamenti automatici
+### Automatic security updates
 
-`unattended-upgrades` su Debian/Ubuntu, `dnf-automatic` su Fedora/RHEL,
-limitati agli aggiornamenti di sicurezza.
+`unattended-upgrades` on Debian/Ubuntu; `dnf-automatic` on Fedora/RHEL, configured to
+**install** security updates (its default only downloads them) and enabled through its timer
+(`dnf5-automatic.timer` on Fedora 41 and later).
 
 ---
 
-## Certificate Authority SSH
+## SSH certificate authority
 
-Con `authorized_keys` ogni server va aggiornato a mano quando una persona
-entra o esce. Con una CA il server si fida di **una sola chiave**: i
-certificati firmati valgono ovunque e scadono da soli.
+With `authorized_keys`, every server must be updated by hand whenever someone joins or leaves.
+With a CA, servers trust **one key**: signed certificates work everywhere and expire on their own.
 
-**1. Genera la CA** — sulla tua macchina, non sul server:
+**1. Generate the CA** on your own machine, not on the server:
 
 ```bash
 ./hardserver.sh --gen-ca ~/.ssh/hardserver_ca
 ```
 
-Vengono creati `hardserver_ca` (privata) e `hardserver_ca.pub` (pubblica).
-La chiave privata non va mai copiata sui server: chi la possiede può
-generare certificati validi per qualsiasi utente.
+The private key never goes to a server: whoever holds it can sign certificates for any user.
 
-**2. Firma la chiave di un utente:**
+**2. Sign a user's key:**
 
 ```bash
-ssh-keygen -s ~/.ssh/hardserver_ca \
-           -I "cert-admin" \
-           -n admin \
-           -V +52w \
-           ~/.ssh/id_ed25519.pub
+ssh-keygen -s ~/.ssh/hardserver_ca -I "cert-admin" -n admin -V +52w ~/.ssh/id_ed25519.pub
 ```
 
-`-n` indica per quale utente del server il certificato è valido, `-V` la durata.
+`-n` is the server user the certificate is valid for, `-V` its validity.
 
-**3. Installa la CA sul server**, in `hardserver.conf`:
+**3. Install the CA on the server**, in `hardserver.conf`:
 
 ```bash
 SSH_USE_CA=true
 SSH_CA_PUBKEY="/root/hardserver_ca.pub"
 ```
 
-```bash
-sudo ./hardserver.sh --apply
-```
+then `sudo ./hardserver.sh --apply`. The public key is installed in `/etc/ssh/ca/` and referenced
+by `TrustedUserCAKeys`. HardServer refuses a file that contains a private key.
 
-**4. Collegati:**
-
-```bash
-ssh -i ~/.ssh/id_ed25519 admin@server
-```
-
-Il certificato viene presentato in automatico se si trova accanto alla chiave
-privata con il nome `id_ed25519-cert.pub`.
-
-Lo script rifiuta di installare una chiave privata al posto di quella
-pubblica, controllo che evita un errore dalle conseguenze gravi.
+**4. Connect:** `ssh -i ~/.ssh/id_ed25519 admin@server` (the certificate is picked up
+automatically when it sits next to the key as `id_ed25519-cert.pub`).
 
 ---
 
-## Distribuzioni supportate
+## Supported distributions
 
-| Famiglia | Distribuzioni | Firewall | Servizio SSH |
+| Family | Distributions | Firewall | SSH unit |
 |---|---|---|---|
-| Debian | Ubuntu, Debian, Mint, Pop!_OS, Kali | UFW | `ssh` |
-| RHEL | Fedora, CentOS, Rocky, AlmaLinux, Oracle | firewalld | `sshd` |
-| Arch | Arch, Manjaro, EndeavourOS | UFW o nftables | `sshd` |
-| SUSE | openSUSE, SLES | firewalld | `sshd` |
+| Debian | Ubuntu, Debian, Mint, Pop!_OS, Kali | UFW, installed if missing | `ssh` |
+| RHEL | Fedora, CentOS, Rocky, AlmaLinux, Oracle | firewalld, installed if missing | `sshd` |
+| Arch | Arch, Manjaro, EndeavourOS | UFW, if installed | `sshd` |
+| SUSE | openSUSE, SLES | firewalld, if installed | `sshd` |
 
-Gestore pacchetti, nome dell'unità SSH, percorsi dei log, firewall e sistema
-MAC vengono rilevati all'avvio: non serve configurare nulla a mano.
-
----
-
-## Se qualcosa va storto
-
-**Non riesco più a collegarmi via SSH**
-
-Dalla console della macchina (accesso fisico, o console della VM/del provider):
-
-```bash
-sudo /percorso/hardserver.sh --rollback
-sudo systemctl restart sshd     # oppure ssh su Debian/Ubuntu
-```
-
-**Voglio annullare solo la configurazione SSH**
-
-```bash
-sudo rm /etc/ssh/sshd_config.d/99-hardserver.conf
-sudo systemctl restart sshd
-```
-
-**Lo script dice che rischio di restare fuori**
-
-È il comportamento corretto: l'utente indicato non ha una chiave SSH.
-Installala e riprova:
-
-```bash
-ssh-copy-id utente@server
-```
-
-**Mi sono bloccato da solo con Fail2Ban**
-
-```bash
-sudo fail2ban-client set sshd unbanip TUO_INDIRIZZO_IP
-```
-
-Per evitarlo, imposta `FAIL2BAN_IGNORE_IP` con la tua rete.
+Package manager, SSH unit, log paths, firewall and MAC system (SELinux or AppArmor) are detected
+at start-up. A system with neither UFW nor firewalld (for example plain nftables rules) keeps its
+firewall as it is, and the run says so.
 
 ---
 
-## Struttura del progetto
+## Rollback: what it covers
 
-```
-hardserver/
-├── hardserver.sh              Entry point: gestisce le modalità
-├── hardserver.conf.example    Modello di configurazione
-└── lib/
-    ├── ui.sh          Output a terminale e registro degli esiti
-    ├── distro.sh      Rilevamento distribuzione e percorsi
-    ├── preflight.sh   Controlli anti-lockout, eseguiti prima di tutto
-    ├── backup.sh      Copie di sicurezza e ripristino
-    ├── ssh.sh         Configurazione di OpenSSH e validazione
-    ├── ssh_ca.sh      Certificate Authority
-    └── services.sh    Firewall, Fail2Ban, auditd, kernel, aggiornamenti
-```
+`--rollback` restores **files**: the previous versions come back, the files HardServer created
+are removed, then sshd (only if its restored configuration passes `sshd -t`), Fail2Ban, auditd
+and sysctl reload them.
 
-Ogni modulo ha una responsabilità sola e comunica tramite funzioni con
-prefisso (`ui::`, `distro::`, `ssh::`...). Le funzioni che modificano il
-sistema hanno tutte una corrispondente `::audit` che verifica lo stato senza
-toccare nulla: è il motivo per cui `--audit` e `--apply` non possono andare
-fuori sincrono.
+Two things are not undone: **firewall rules** and **installed packages**, which are managed with
+their own tools (`ufw`, `firewall-cmd`, the package manager). Kernel parameters removed from the
+files keep their current value until the next reboot.
 
-Tutti i file passano `shellcheck -S warning` senza segnalazioni.
+Each `--apply` creates a new session, and `--rollback` restores the latest one. To go back to the
+state before the first run, restore the oldest session: `--list-backups`, then
+`--rollback <session>`.
 
 ---
 
-## Licenza
+## Troubleshooting
 
-MIT — vedi [LICENSE](LICENSE).
+**I cannot log in over SSH any more.** From the machine's console (physical, or the VM/provider console):
+
+```bash
+sudo /path/to/hardserver.sh --rollback
+```
+
+**I only want to undo the SSH settings.**
+
+```bash
+sudo rm /etc/ssh/sshd_config.d/00-hardserver.conf
+sudo systemctl restart sshd        # ssh on Debian/Ubuntu
+```
+
+**The script says I would be locked out.** That is the intended behaviour: the admin user has no
+SSH key, or a rule would exclude them. Install a key with `ssh-copy-id user@server` and run again.
+
+**Fail2Ban banned me.** `sudo fail2ban-client set sshd unbanip YOUR_IP`, and add your network to
+`FAIL2BAN_IGNORE_IP`.
+
+**SELinux and a custom SSH port.** Allow the port first:
+`sudo semanage port -a -t ssh_port_t -p tcp 2222`.
+
+---
+
+## Project structure and tests
+
+```
+HardServer/
+├── hardserver.sh              Entry point: parses the mode
+├── hardserver.conf.example    Configuration template
+├── lib/
+│   ├── ui.sh                  Terminal output and result log
+│   ├── distro.sh              Distribution and tool detection
+│   ├── preflight.sh           Anti-lockout checks, run before anything else
+│   ├── backup.sh              Backups, rollback, service reload
+│   ├── ssh.sh                 OpenSSH configuration, validation, verification
+│   ├── ssh_ca.sh              Certificate authority
+│   └── services.sh            Firewall, Fail2Ban, auditd, kernel, updates
+└── tests/
+    ├── smoke.sh               End-to-end test, run inside a throwaway container
+    └── run-in-container.sh    Runs it with podman or docker
+```
+
+Each module has one responsibility and exposes prefixed functions (`ui::`, `ssh::`, …). Every
+function that changes the system has a matching `::audit` function that checks the same state
+without touching it, so `--audit` and `--apply` cannot drift apart.
+
+**Tests.** `tests/smoke.sh` runs inside a container that contains a cloud-init drop-in and a
+leftover from an older version, then checks the result: the effective sshd settings after
+`--apply`, the state after `--rollback`, `--dry-run` changing nothing, and the anti-lockout
+refusals. CI runs it on Debian 12, Ubuntu 24.04 and Fedora, plus `shellcheck -S warning`, on
+every push.
+
+```bash
+tests/run-in-container.sh debian:12
+```
+
+Containers have no systemd or netfilter, so the test covers the logic (SSH configuration,
+preflight checks, backup and rollback), not the running services.
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE).

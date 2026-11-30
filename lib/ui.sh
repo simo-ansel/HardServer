@@ -153,33 +153,6 @@ ui::banner() {
 }
 
 # --------------------------------------------------------------------------
-# Interazione
-# --------------------------------------------------------------------------
-
-# Domanda sì/no. In modalità non interattiva usa il valore predefinito.
-# Uso: ui::confirm "Procedere?" "n"
-ui::confirm() {
-    local domanda="$1" predefinito="${2:-n}"
-
-    if [[ "${ASSUME_YES:-false}" == "true" ]]; then
-        printf '  %s? %s → sì (modalità non interattiva)%s\n' "$C_DIM" "$domanda" "$C_RESET"
-        return 0
-    fi
-
-    if [[ ! -t 0 ]]; then
-        printf '  %s? %s → %s (nessun terminale)%s\n' "$C_DIM" "$domanda" "$predefinito" "$C_RESET"
-        [[ "$predefinito" == "s" ]] && return 0 || return 1
-    fi
-
-    local suggerimento risposta
-    [[ "$predefinito" == "s" ]] && suggerimento="[S/n]" || suggerimento="[s/N]"
-
-    read -r -p "  ? $domanda $suggerimento " risposta
-    risposta="${risposta:-$predefinito}"
-    [[ "${risposta,,}" =~ ^(s|si|sì|y|yes)$ ]]
-}
-
-# --------------------------------------------------------------------------
 # Riepilogo finale
 # --------------------------------------------------------------------------
 

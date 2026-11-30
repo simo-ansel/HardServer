@@ -27,13 +27,17 @@ ADMIN_USER=""
 # =============================================================================
 
 # Porta di ascolto. Cambiarla riduce il rumore delle scansioni automatiche,
-# ma non è una misura di sicurezza: ricordati di aggiornare anche
-# FIREWALL_ALLOW_PORTS qui sotto.
+# ma non è una misura di sicurezza. Il firewall la apre da solo, insieme a
+# quella su cui sshd ascolta adesso, che va chiusa a mano dopo aver
+# verificato l'accesso. Con SELinux attivo la porta va prima autorizzata:
+#   semanage port -a -t ssh_port_t -p tcp <porta>
 SSH_PORT=22
 
 # Accesso diretto come root.
 #   no                 nessun accesso root (consigliato)
 #   prohibit-password  root solo con chiave, mai con password
+# Se l'utente amministrativo è root, "no" viene rifiutato: gli toglierebbe
+# l'accesso.
 SSH_PERMIT_ROOT_LOGIN="no"
 
 # Autenticazione con password.
@@ -48,7 +52,7 @@ SSH_MAX_AUTH_TRIES=3
 SSH_LOGIN_GRACE_TIME=30
 
 # Elenco degli utenti autorizzati, separati da spazio.
-# Vuoto = tutti gli utenti del sistema.
+# Vuoto = tutti gli utenti del sistema. Deve contenere ADMIN_USER.
 #   SSH_ALLOW_USERS="admin deploy"
 SSH_ALLOW_USERS=""
 
@@ -90,8 +94,8 @@ SSH_CA_PUBKEY=""        # es. "/root/hardserver_ca.pub"
 FIREWALL_ENABLE=true
 
 # Porte da lasciare aperte in ingresso. Tutto il resto viene bloccato.
-# La porta SSH viene aperta PRIMA di attivare il firewall, per non
-# interrompere la sessione in corso.
+# La porta SSH (SSH_PORT e quella attuale) viene aggiunta in ogni caso,
+# e aperta PRIMA di attivare il firewall, per non interrompere la sessione.
 FIREWALL_ALLOW_PORTS=("22/tcp")
 # Esempio per un server web:
 #FIREWALL_ALLOW_PORTS=("22/tcp" "80/tcp" "443/tcp")
@@ -124,8 +128,10 @@ FAIL2BAN_IGNORE_IP=""
 
 AUDIT_ENABLE=true
 
-# File da sorvegliare: ogni lettura o modifica genera un evento.
-# Le regole vengono scritte in /etc/audit/rules.d/ e sopravvivono al riavvio.
+# File da sorvegliare: ogni scrittura o modifica degli attributi (permessi,
+# proprietario) genera un evento. Le regole vengono scritte in
+# /etc/audit/rules.d/ e sopravvivono al riavvio. Oltre a questi file vengono
+# sempre sorvegliati /etc/sudoers.d/ e il caricamento dei moduli del kernel.
 AUDIT_WATCH_FILES=(
     "/etc/passwd"
     "/etc/shadow"
@@ -150,7 +156,8 @@ SYSCTL_ENABLE=true
 # =============================================================================
 
 # Installa automaticamente gli aggiornamenti di sicurezza.
-# Su Debian/Ubuntu usa unattended-upgrades, su Fedora/RHEL dnf-automatic.
+# Su Debian/Ubuntu usa unattended-upgrades, su Fedora/RHEL dnf-automatic
+# (configurato per installare, non solo scaricare).
 AUTO_UPDATES_ENABLE=true
 
 
@@ -158,10 +165,7 @@ AUTO_UPDATES_ENABLE=true
 # BACKUP
 # =============================================================================
 
-# Dove salvare le copie dei file prima di modificarli.
+# Dove salvare le copie dei file prima di modificarli. Ogni --apply crea
+# una sessione: --rollback ripristina la più recente, --rollback <sessione>
+# una precedente (l'elenco con --list-backups).
 BACKUP_DIR="/var/backups/hardserver"
-
-# Rispondi "sì" automaticamente a ogni domanda.
-# Serve per l'esecuzione non presidiata; usalo solo dopo aver verificato
-# il risultato con --dry-run.
-ASSUME_YES=false

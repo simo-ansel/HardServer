@@ -54,8 +54,11 @@ preflight::user_has_authorized_key() {
 
     [[ -n "$home" && -r "${home}/.ssh/authorized_keys" ]] || return 1
 
-    # Una riga valida non è vuota e non è un commento
-    grep -qE '^[[:space:]]*(ssh-|ecdsa-|sk-)' "${home}/.ssh/authorized_keys" 2>/dev/null
+    # Una riga valida non è un commento e contiene un tipo di chiave seguito
+    # dai dati in base64 (che iniziano sempre con AAAA). Il tipo può essere
+    # preceduto da opzioni come from="..." o restrict.
+    grep -vE '^[[:space:]]*(#|$)' "${home}/.ssh/authorized_keys" 2>/dev/null \
+        | grep -qE '(^|[[:space:]])(ssh-|ecdsa-|sk-)[[:alnum:]@.-]+[[:space:]]+AAAA'
 }
 
 # Verifica che il server sia configurato per accettare certificati di una CA.
@@ -121,6 +124,45 @@ preflight::check_lockout_risk() {
 }
 
 # --------------------------------------------------------------------------
+# Regole che chiuderebbero fuori anche chi ha la chiave giusta
+# --------------------------------------------------------------------------
+
+preflight::check_access_rules() {
+    local utente="$1" problemi=0
+
+    if [[ "$utente" == "root" && "${SSH_PERMIT_ROOT_LOGIN:-no}" == "no" ]]; then
+        ui::fail "L'utente amministrativo è root, ma SSH_PERMIT_ROOT_LOGIN=\"no\" gli toglierebbe l'accesso" "accesso"
+        ui::info "Usa un utente normale con sudo, oppure SSH_PERMIT_ROOT_LOGIN=\"prohibit-password\"."
+        problemi=1
+    fi
+
+    if [[ -n "${SSH_ALLOW_USERS:-}" && -n "$utente" && " ${SSH_ALLOW_USERS} " != *" ${utente} "* ]]; then
+        ui::fail "L'utente '$utente' non è in SSH_ALLOW_USERS: perderebbe l'accesso" "accesso"
+        problemi=1
+    fi
+
+    # Con SELinux attivo sshd può ascoltare solo sulle porte etichettate
+    # ssh_port_t: su un'altra porta la configurazione è valida, ma il
+    # servizio non riparte.
+    if [[ "${MAC_TYPE:-none}" == "selinux" && "${SSH_PORT:-22}" != "22" ]] \
+       && ! preflight::selinux_allows_ssh_port "$SSH_PORT"; then
+        ui::fail "SELinux non consente a sshd la porta ${SSH_PORT}" "accesso"
+        ui::info "Prima di procedere:  semanage port -a -t ssh_port_t -p tcp ${SSH_PORT}"
+        problemi=1
+    fi
+
+    (( problemi == 0 ))
+}
+
+# Uso: preflight::selinux_allows_ssh_port 2222
+preflight::selinux_allows_ssh_port() {
+    command -v semanage &>/dev/null || return 1
+    semanage port -l 2>/dev/null \
+        | awk '$1 == "ssh_port_t" && $2 == "tcp" { $1 = $2 = ""; print }' \
+        | tr -d ',' | tr -s ' ' '\n' | grep -qx "$1"
+}
+
+# --------------------------------------------------------------------------
 # Sessione corrente
 # --------------------------------------------------------------------------
 
@@ -181,6 +223,7 @@ preflight::run() {
     preflight::check_environment || return 1
     preflight::warn_if_remote
     preflight::check_lockout_risk "$utente" || return 1
+    preflight::check_access_rules "$utente" || return 1
 
     return 0
 }

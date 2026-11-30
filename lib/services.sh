@@ -13,6 +13,10 @@ set -euo pipefail
 # Installazione pacchetti
 # --------------------------------------------------------------------------
 
+# Su un'immagine appena creata l'indice dei pacchetti di apt è spesso vuoto
+# o vecchio, e l'installazione fallisce: lo si aggiorna una volta sola.
+PKG_INDEX_REFRESHED=false
+
 pkg::install() {
     local -a pacchetti=("$@")
     local -a mancanti=()
@@ -38,6 +42,10 @@ pkg::install() {
     local esito=0
     case "$PKG_MANAGER" in
         apt)
+            if [[ "$PKG_INDEX_REFRESHED" != "true" ]]; then
+                apt-get update -qq >/dev/null 2>&1 || ui::warn "Aggiornamento dell'indice di apt fallito" "pacchetti"
+                PKG_INDEX_REFRESHED=true
+            fi
             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${mancanti[@]}" >/dev/null 2>&1 || esito=$? ;;
         dnf)
             dnf install -y -q "${mancanti[@]}" >/dev/null 2>&1 || esito=$? ;;
@@ -103,8 +111,31 @@ svc::is_active() {
 # FIREWALL
 # ==========================================================================
 
+# Porte da aprire: quelle richieste, più la porta SSH configurata e quella
+# su cui sshd ascolta adesso. Senza le ultime due, un FIREWALL_ALLOW_PORTS
+# dimenticato o un cambio di porta non riuscito chiuderebbero fuori
+# la prossima connessione.
+firewall::ports() {
+    local -a porte=()
+    (( ${#FIREWALL_ALLOW_PORTS[@]} > 0 )) && porte=("${FIREWALL_ALLOW_PORTS[@]}")
+    porte+=("${SSH_PORT:-22}/tcp")
+
+    local attuale
+    attuale=$(ssh::effective_setting port)
+    [[ -n "$attuale" ]] && porte+=("${attuale}/tcp")
+
+    printf '%s\n' "${porte[@]}" | awk 'NF && !visto[$0]++'
+}
+
 firewall::apply() {
     ui::step "Firewall"
+
+    local attuale
+    attuale=$(ssh::effective_setting port)
+    if [[ -n "$attuale" && "$attuale" != "${SSH_PORT:-22}" ]]; then
+        ui::info "La porta SSH attuale ($attuale) resta aperta: chiudila quando"
+        ui::info "hai verificato l'accesso sulla nuova porta ${SSH_PORT}."
+    fi
 
     case "$FIREWALL_TOOL" in
         ufw)       firewall::_apply_ufw ;;
@@ -118,9 +149,12 @@ firewall::apply() {
 firewall::_apply_ufw() {
     pkg::install ufw || return 1
 
+    local -a porte
+    mapfile -t porte < <(firewall::ports)
+
     if [[ "${DRY_RUN:-false}" == "true" ]]; then
         ui::dry "Politica predefinita: nega in ingresso, consenti in uscita" "firewall"
-        ui::dry "Apertura porte: ${FIREWALL_ALLOW_PORTS[*]:-22/tcp}" "firewall"
+        ui::dry "Apertura porte: ${porte[*]}" "firewall"
         ui::dry "Attivazione di UFW" "firewall"
         return 0
     fi
@@ -132,7 +166,7 @@ firewall::_apply_ufw() {
     # La porta SSH va aperta PRIMA di attivare il firewall, altrimenti
     # la sessione corrente cade.
     local porta
-    for porta in "${FIREWALL_ALLOW_PORTS[@]:-22/tcp}"; do
+    for porta in "${porte[@]}"; do
         if ufw allow "$porta" >/dev/null 2>&1; then
             ui::ok "Porta aperta: $porta" "firewall"
         else
@@ -153,13 +187,16 @@ firewall::_apply_firewalld() {
     pkg::install firewalld || return 1
     svc::enable firewalld || return 1
 
+    local -a porte
+    mapfile -t porte < <(firewall::ports)
+
     if [[ "${DRY_RUN:-false}" == "true" ]]; then
-        ui::dry "Apertura porte: ${FIREWALL_ALLOW_PORTS[*]:-22/tcp}" "firewall"
+        ui::dry "Apertura porte: ${porte[*]}" "firewall"
         return 0
     fi
 
     local porta numero proto
-    for porta in "${FIREWALL_ALLOW_PORTS[@]:-22/tcp}"; do
+    for porta in "${porte[@]}"; do
         numero="${porta%%/*}"
         proto="${porta##*/}"
         [[ "$proto" == "$numero" ]] && proto="tcp"
@@ -193,9 +230,16 @@ firewall::audit() {
                 ui::warn "UFW non attivo" "firewall"
             fi ;;
         firewalld)
-            svc::is_active firewalld \
-                && ui::ok "firewalld attivo" "firewall" \
-                || ui::warn "firewalld non attivo" "firewall" ;;
+            if svc::is_active firewalld; then
+                ui::ok "firewalld attivo" "firewall"
+                # Le zone predefinite non sono tutte uguali: su alcune
+                # distribuzioni lasciano aperti servizi come cockpit.
+                ui::info "Zona $(firewall-cmd --get-default-zone 2>/dev/null):" \
+                         "servizi [$(firewall-cmd --list-services 2>/dev/null)]" \
+                         "porte [$(firewall-cmd --list-ports 2>/dev/null)]"
+            else
+                ui::warn "firewalld non attivo" "firewall"
+            fi ;;
         *)
             ui::warn "Nessun firewall rilevato" "firewall" ;;
     esac
@@ -335,17 +379,14 @@ audit::apply() {
         echo "# Modifiche a utenti, gruppi e privilegi"
         echo "-w /etc/sudoers.d/ -p wa -k hardserver_sudo"
         echo ""
-        echo "# Caricamento e rimozione di moduli del kernel"
-        echo "-w /sbin/insmod  -p x -k hardserver_moduli"
-        echo "-w /sbin/rmmod   -p x -k hardserver_moduli"
-        echo "-w /sbin/modprobe -p x -k hardserver_moduli"
+        audit::_module_rules
     } > "$regole"
 
     chmod 0640 "$regole"
     ui::ok "Regole scritte in $regole (persistenti al riavvio)" "auditd"
 
     local n
-    n=$(grep -c '^-w' "$regole" 2>/dev/null) || n=0
+    n=$(grep -cE '^-[wa] ' "$regole" 2>/dev/null) || n=0
     ui::info "$n regole di sorveglianza definite"
 
     svc::enable auditd || true
@@ -355,6 +396,23 @@ audit::apply() {
         augenrules --load &>/dev/null \
             && ui::ok "Regole caricate" "auditd" \
             || ui::warn "Caricamento delle regole fallito: riavvia auditd" "auditd"
+    fi
+    return 0
+}
+
+# Caricamento e rimozione di moduli del kernel. Si sorvegliano le chiamate
+# di sistema invece dei programmi: insmod, modprobe e rmmod sono spesso
+# collegamenti a kmod, e un modulo si può caricare anche senza di loro.
+audit::_module_rules() {
+    local syscalls="-S init_module -S finit_module -S delete_module"
+
+    echo "# Caricamento e rimozione di moduli del kernel"
+    if [[ "$(getconf LONG_BIT 2>/dev/null)" == "64" ]]; then
+        echo "-a always,exit -F arch=b64 ${syscalls} -k hardserver_moduli"
+    fi
+    # Su x86_64 anche i programmi a 32 bit possono caricare moduli.
+    if [[ "$(uname -m)" == "x86_64" || "$(getconf LONG_BIT 2>/dev/null)" == "32" ]]; then
+        echo "-a always,exit -F arch=b32 ${syscalls} -k hardserver_moduli"
     fi
     return 0
 }
@@ -374,7 +432,7 @@ audit::audit() {
 
     if command -v auditctl &>/dev/null; then
         local n
-        n=$(auditctl -l 2>/dev/null | grep -c '^-w') || n=0
+        n=$(auditctl -l 2>/dev/null | grep -cE '^-[wa] ') || n=0
         (( n > 0 )) \
             && ui::ok "$n regole di sorveglianza caricate" "auditd" \
             || ui::warn "Nessuna regola di sorveglianza attiva" "auditd"
@@ -527,14 +585,30 @@ APT::Periodic::Unattended-Upgrade "1";
 EOF
             ui::ok "Aggiornamenti automatici attivi" "aggiornamenti" ;;
         rhel)
-            local conf="/etc/dnf/automatic.conf"
-            if [[ -w "$conf" ]]; then
+            # Per impostazione predefinita dnf-automatic scarica gli
+            # aggiornamenti senza installarli. Le modifiche vanno sempre in
+            # /etc/dnf/automatic.conf: con dnf (RHEL 8 e 9) è il file completo,
+            # con dnf5 (Fedora 41 e successive) contiene solo i valori che
+            # cambiano rispetto a /usr/share/dnf5/dnf5-plugins/automatic.conf.
+            local conf="/etc/dnf/automatic.conf" timer="dnf-automatic.timer"
+            [[ -d /usr/share/dnf5/dnf5-plugins ]] && timer="dnf5-automatic.timer"
+
+            if [[ ! -e "$conf" ]]; then
+                backup::file "$conf"
+                printf '%s\n' "# Generato da HardServer: valori diversi da quelli predefiniti" \
+                    "[commands]" "apply_updates = yes" "upgrade_type = security" > "$conf"
+            elif grep -qE '^(apply_updates|upgrade_type)' "$conf"; then
                 backup::file "$conf"
                 sed -i 's/^apply_updates.*/apply_updates = yes/' "$conf"
                 sed -i 's/^upgrade_type.*/upgrade_type = security/' "$conf"
+            else
+                ui::warn "Imposta a mano apply_updates = yes e upgrade_type = security in $conf" "aggiornamenti"
+                return 1
             fi
-            svc::enable dnf-automatic.timer || true
-            ui::ok "Aggiornamenti di sicurezza automatici attivi" "aggiornamenti" ;;
+            ui::ok "Installa solo gli aggiornamenti di sicurezza ($conf)" "aggiornamenti"
+
+            # svc::enable segnala già il motivo se il timer non parte.
+            svc::enable "$timer" || return 1 ;;
     esac
     return 0
 }
@@ -551,9 +625,11 @@ updates::audit() {
                 ui::warn "Aggiornamenti automatici non configurati" "aggiornamenti"
             fi ;;
         rhel)
-            svc::is_active dnf-automatic.timer \
-                && ui::ok "dnf-automatic attivo" "aggiornamenti" \
-                || ui::warn "Aggiornamenti automatici non attivi" "aggiornamenti" ;;
+            if svc::is_active dnf5-automatic.timer || svc::is_active dnf-automatic.timer; then
+                ui::ok "Timer degli aggiornamenti automatici attivo" "aggiornamenti"
+            else
+                ui::warn "Aggiornamenti automatici non attivi" "aggiornamenti"
+            fi ;;
         *)
             ui::skip "Verifica non disponibile su $DISTRO_ID" "aggiornamenti" ;;
     esac

@@ -11,12 +11,22 @@
 #     ripartire, chiudendo fuori chiunque
 #   - su OpenSSH vince la PRIMA occorrenza di una direttiva, quindi il
 #     drop-in deve essere incluso in cima a sshd_config (lo è per
-#     impostazione predefinita su Debian/Ubuntu e Fedora recenti)
+#     impostazione predefinita su Debian/Ubuntu e Fedora recenti) e deve
+#     essere il primo dei drop-in, che vengono letti in ordine alfabetico
+#   - dopo il riavvio si confrontano i valori che sshd usa davvero
+#     (sshd -T) con quelli richiesti: un file letto prima, o un blocco
+#     Match, può prevalere senza che nulla lo segnali
 # =============================================================================
 
 set -euo pipefail
 
-readonly SSH_DROPIN_NAME="99-hardserver.conf"
+# Il prefisso 00 fa leggere questo file prima dei drop-in della
+# distribuzione (40-redhat-crypto-policies.conf, 50-redhat.conf,
+# 50-cloud-init.conf...): con 99, letto per ultimo, ogni direttiva che
+# quei file impostano già veniva ignorata.
+readonly SSH_DROPIN_NAME="00-hardserver.conf"
+# Nome usato fino alla versione 2.0: va rimosso per non lasciare due file.
+readonly SSH_DROPIN_LEGACY="99-hardserver.conf"
 
 # Percorso del file di configurazione da scrivere.
 ssh::config_target() {
@@ -168,6 +178,16 @@ ssh::harden() {
         cp -a "$target" "$salvataggio"
     fi
 
+    # Il drop-in delle versioni precedenti viene messo da parte: se tutto va
+    # bene sparisce, altrimenti torna al suo posto con il resto.
+    local legacy="" legacy_copia=""
+    if [[ -n "${SSH_CONFIG_DIR:-}" && -e "${SSH_CONFIG_DIR}/${SSH_DROPIN_LEGACY}" ]]; then
+        legacy="${SSH_CONFIG_DIR}/${SSH_DROPIN_LEGACY}"
+        backup::file "$legacy"
+        legacy_copia=$(mktemp)
+        mv "$legacy" "$legacy_copia"
+    fi
+
     install -m 0600 -o root -g root "$tmp" "$target"
     rm -f "$tmp"
 
@@ -181,20 +201,80 @@ ssh::harden() {
         else
             # Rollback immediato: meglio nessun hardening che un server
             # irraggiungibile.
-            if [[ -n "$salvataggio" ]]; then
-                cp -a "$salvataggio" "$target"
-            else
-                rm -f "$target"
-            fi
-            rm -f "$salvataggio"
+            ssh::_revert "$target" "$salvataggio" "$legacy" "$legacy_copia"
             ui::fail "Configurazione SSH non valida, modifiche annullate" "ssh"
             ui::info "$esito"
             return 1
         fi
     fi
-    rm -f "$salvataggio"
 
-    ssh::restart
+    if ! ssh::restart; then
+        # Configurazione valida ma servizio che non riparte (per esempio una
+        # porta che SELinux non consente a sshd): un sshd fermo non accetta
+        # nuove connessioni, quindi si torna subito alla configurazione di prima.
+        ssh::_revert "$target" "$salvataggio" "$legacy" "$legacy_copia"
+        if systemctl restart "${SSH_SERVICE}" 2>/dev/null; then
+            ui::warn "Ripristinata la configurazione precedente: ${SSH_SERVICE} di nuovo attivo" "ssh"
+        else
+            ui::fail "Anche con la configurazione precedente ${SSH_SERVICE} non riparte: controlla subito" "ssh"
+        fi
+        return 1
+    fi
+
+    rm -f "$salvataggio" "$legacy_copia"
+    [[ -n "$legacy" ]] && ui::ok "Rimosso il drop-in delle versioni precedenti: $legacy" "ssh"
+
+    ssh::verify_effective
+}
+
+# Rimette la configurazione com'era prima di ssh::harden.
+# Uso: ssh::_revert <file scritto> <sua copia o ""> <drop-in legacy o ""> <sua copia o "">
+ssh::_revert() {
+    local target="$1" copia="$2" legacy="$3" legacy_copia="$4"
+
+    if [[ -n "$copia" ]]; then
+        cp -a "$copia" "$target"
+    else
+        rm -f "$target"
+    fi
+    [[ -n "$legacy" && -n "$legacy_copia" ]] && cp -a "$legacy_copia" "$legacy"
+    rm -f "$copia" "$legacy_copia"
+    return 0
+}
+
+# Confronta i valori che sshd usa davvero con quelli richiesti.
+# Un altro file letto prima di questo, o un blocco Match, può prevalere:
+# meglio saperlo adesso che scoprirlo dalla prossima analisi.
+ssh::verify_effective() {
+    if ! sshd -T &>/dev/null; then
+        ui::warn "Impossibile leggere i valori effettivi con sshd -T" "ssh"
+        return 0
+    fi
+
+    local -A attesi=(
+        [permitrootlogin]="${SSH_PERMIT_ROOT_LOGIN:-no}"
+        [passwordauthentication]="${SSH_PASSWORD_AUTH:-no}"
+        [kbdinteractiveauthentication]="no"
+        [x11forwarding]="no"
+        [maxauthtries]="${SSH_MAX_AUTH_TRIES:-3}"
+    )
+
+    local chiave valore diversi=0
+    for chiave in "${!attesi[@]}"; do
+        valore=$(ssh::effective_setting "$chiave")
+        if [[ "${valore,,}" != "${attesi[$chiave],,}" ]]; then
+            ui::fail "$chiave in vigore: ${valore:-?} (richiesto ${attesi[$chiave]})" "ssh"
+            diversi=$((diversi+1))
+        fi
+    done
+
+    if (( diversi > 0 )); then
+        ui::info "Un altro file di configurazione prevale: cercalo con"
+        ui::info "  grep -rni '<direttiva>' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/"
+        return 1
+    fi
+    ui::ok "Valori effettivi verificati con sshd -T" "ssh"
+    return 0
 }
 
 ssh::restart() {
